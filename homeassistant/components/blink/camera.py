@@ -12,7 +12,7 @@ from blinkpy.livestream import BlinkLiveStream
 from requests.exceptions import ChunkedEncodingError
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     HomeAssistantError,
@@ -59,13 +59,6 @@ async def async_setup_entry(
     ]
 
     async_add_entities(entities)
-
-
-def _liveview_stopped(livestream: BlinkLiveStream) -> bool:
-    """Return if the liveview was stopped or Blink closed its connection."""
-    return livestream.target_writer is not None and (
-        livestream.target_writer.is_closing() or livestream.target_reader.at_eof()
-    )
 
 
 class BlinkCamera(CoordinatorEntity[BlinkUpdateCoordinator], Camera):
@@ -125,17 +118,21 @@ class BlinkCamera(CoordinatorEntity[BlinkUpdateCoordinator], Camera):
             return
         # Blink allows one liveview per camera, so clients share a running one
         async with self._liveview_lock:
-            if (livestream := self._livestream) is not None and not _liveview_stopped(
-                livestream
-            ):
-                feed = None
-            elif (livestream := await self._async_start_liveview()) is None:
-                writer.write(HTTP_RESPONSE_UNAVAILABLE)
-                writer.close()
-                return
-            else:
+            feed: asyncio.Task[None] | None = None
+            if (livestream := self._joinable_liveview()) is None:
+                livestream = await self._async_start_liveview()
+                if livestream is None:
+                    writer.write(HTTP_RESPONSE_UNAVAILABLE)
+                    writer.close()
+                    return
                 started = time.monotonic()
-                feed = self._async_feed_liveview(livestream)
+                self._livestream = livestream
+                # Not started eagerly, so the client has joined before it can end
+                feed = self.hass.async_create_background_task(
+                    self._async_feed_liveview(livestream),
+                    f"blink livestream {self._camera.name}",
+                    eager_start=False,
+                )
         writer.write(HTTP_RESPONSE_OK)
         await livestream.join(reader, writer)
         if feed is None:
@@ -155,6 +152,16 @@ class BlinkCamera(CoordinatorEntity[BlinkUpdateCoordinator], Camera):
             )
             self._block_liveview()
 
+    def _joinable_liveview(self) -> BlinkLiveStream | None:
+        """Return the running liveview, unless it was stopped or Blink closed it."""
+        if (livestream := self._livestream) is None:
+            return None
+        if livestream.target_writer is not None and (
+            livestream.target_writer.is_closing() or livestream.target_reader.at_eof()
+        ):
+            return None
+        return livestream
+
     async def _async_start_liveview(self) -> BlinkLiveStream | None:
         """Start a new liveview, unless liveviews are blocked or it fails."""
         if time.monotonic() < self._liveview_blocked_until:
@@ -171,22 +178,16 @@ class BlinkCamera(CoordinatorEntity[BlinkUpdateCoordinator], Camera):
             self._block_liveview()
         return None
 
-    def _async_feed_liveview(self, livestream: BlinkLiveStream) -> asyncio.Task[None]:
+    async def _async_feed_liveview(self, livestream: BlinkLiveStream) -> None:
         """Stream the liveview to its clients until it ends."""
-        self._livestream = livestream
-        feed = self.hass.async_create_background_task(
-            livestream.feed(), f"blink livestream {self._camera.name}"
-        )
-
-        @callback
-        def _async_feed_done(_: asyncio.Task[None]) -> None:
-            # Disconnect the clients when Blink ends the stream or fails to connect
-            livestream.stop()
-            if self._livestream is livestream:
-                self._livestream = None
-
-        feed.add_done_callback(_async_feed_done)
-        return feed
+        # Leaving the context disconnects the clients and ends the Blink session
+        async with livestream:
+            try:
+                await livestream.feed()
+            finally:
+                # A new liveview may have replaced this one already
+                if self._livestream is livestream:
+                    self._livestream = None
 
     def _block_liveview(self) -> None:
         """Do not start new liveviews for a while."""
@@ -246,7 +247,7 @@ class BlinkCamera(CoordinatorEntity[BlinkUpdateCoordinator], Camera):
     @override
     def motion_detection_enabled(self) -> bool:
         """Return the state of the camera."""
-        return self._camera.arm
+        return self._camera.arm or False
 
     @property
     @override

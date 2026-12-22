@@ -122,6 +122,11 @@ def livestream(camera: MagicMock) -> MagicMock:
         )
         await stopped.wait()
 
+    async def aexit(*args: object) -> None:
+        stop()
+
+    livestream.__aenter__.return_value = livestream
+    livestream.__aexit__.side_effect = aexit
     livestream.join.side_effect = join
     livestream.stop.side_effect = stop
     livestream.feed.side_effect = feed
@@ -162,7 +167,7 @@ async def test_livestream(
 
     _, writer = await _async_connect(hass)
     async with asyncio.timeout(5):
-        while not livestream.join.await_count:
+        while not (livestream.join.await_count and livestream.feed.await_count):
             await asyncio.sleep(0)
     camera.init_livestream.assert_awaited_once()
     livestream.feed.assert_called_once()
@@ -171,6 +176,9 @@ async def test_livestream(
     await writer.wait_closed()
     async with asyncio.timeout(5):
         await livestream.stopped.wait()
+        # The session is always closed, which marks the Blink command as done
+        while not livestream.__aexit__.await_count:
+            await asyncio.sleep(0)
 
 
 @pytest.mark.usefixtures("mock_blink_api", "mock_blink_auth_api", "socket_enabled")

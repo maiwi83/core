@@ -3,7 +3,7 @@
 import asyncio
 import errno
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, create_autospec
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, create_autospec
 from urllib.parse import urlparse
 
 from blinkpy.auth import UnauthorizedError
@@ -123,6 +123,17 @@ def livestream(camera: MagicMock) -> MagicMock:
     async def aexit(*args: object) -> None:
         stop()
 
+    def is_joinable() -> bool:
+        # Like blinkpy, a stopped liveview or one Blink closed cannot be joined
+        if stopped.is_set():
+            return False
+        if livestream.target_writer is None:
+            return True
+        return not (
+            livestream.target_writer.is_closing() or livestream.target_reader.at_eof()
+        )
+
+    type(livestream).is_joinable = PropertyMock(side_effect=is_joinable)
     livestream.__aenter__.return_value = livestream
     livestream.__aexit__.side_effect = aexit
     livestream.join.side_effect = join
@@ -470,3 +481,37 @@ async def test_livestream_blocked_after_blink_disconnected(
 
     await _async_connect_and_wait_closed(hass)
     assert camera.init_livestream.await_count == 1
+
+
+@pytest.mark.usefixtures("mock_blink_api", "mock_blink_auth_api", "socket_enabled")
+async def test_livestream_not_shared_after_blink_disconnected(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    camera: MagicMock,
+    livestream: MagicMock,
+) -> None:
+    """Test a client does not join a liveview Blink already closed.
+
+    blinkpy keeps the liveview running while clients are connected, even after
+    Blink closed the connection, so a new client needs a new liveview.
+    """
+    mock_config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    _, writer1 = await _async_connect(hass)
+    async with asyncio.timeout(5):
+        while livestream.target_reader is None or not livestream.join.await_count:
+            await asyncio.sleep(0)
+    livestream.target_reader.feed_eof()
+
+    _, writer2 = await _async_connect(hass)
+    async with asyncio.timeout(5):
+        while camera.init_livestream.await_count < 2:
+            await asyncio.sleep(0)
+
+    for writer in (writer1, writer2):
+        writer.close()
+        await writer.wait_closed()
+    async with asyncio.timeout(5):
+        await livestream.stopped.wait()

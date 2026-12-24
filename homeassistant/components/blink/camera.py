@@ -100,7 +100,7 @@ class BlinkCamera(CoordinatorEntity[BlinkUpdateCoordinator], Camera):
         # Blink allows one liveview per camera, so clients share a running one
         async with self._liveview_lock:
             feed: asyncio.Task[None] | None = None
-            if (livestream := self._joinable_liveview()) is None:
+            if (livestream := self._livestream) is None or not livestream.is_joinable:
                 livestream = await self._async_start_liveview()
                 if livestream is None:
                     writer.close()
@@ -130,16 +130,6 @@ class BlinkCamera(CoordinatorEntity[BlinkUpdateCoordinator], Camera):
                 "Blink ended the livestream for %s right away", self._camera.name
             )
             self._block_liveview()
-
-    def _joinable_liveview(self) -> BlinkLiveStream | None:
-        """Return the running liveview, unless it was stopped or Blink closed it."""
-        if (livestream := self._livestream) is None:
-            return None
-        if livestream.target_writer is not None and (
-            livestream.target_writer.is_closing() or livestream.target_reader.at_eof()
-        ):
-            return None
-        return livestream
 
     async def _async_start_liveview(self) -> BlinkLiveStream | None:
         """Start a new liveview, unless liveviews are blocked or it fails."""

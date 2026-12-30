@@ -189,14 +189,27 @@ async def test_livestream(
 
 
 @pytest.mark.usefixtures("mock_blink_api", "mock_blink_auth_api", "socket_enabled")
-async def test_livestream_ended_by_blink(
+async def test_livestream_connection_failed(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
+    camera: MagicMock,
     livestream: MagicMock,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test the client is disconnected when the liveview fails."""
-    livestream.feed.side_effect = OSError("connection refused")
+    """Test no new liveview is started for a while after the connection failed.
+
+    blinkpy logs the error, disconnects the clients and returns. Marking the
+    command as done afterwards can take longer than a client needs to reconnect.
+    """
+    command_done = asyncio.Event()
+
+    async def feed() -> None:
+        livestream.stop()
+
+    async def aexit(*args: object) -> None:
+        await command_done.wait()
+
+    livestream.feed.side_effect = feed
+    livestream.__aexit__.side_effect = aexit
     mock_config_entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
     await hass.async_block_till_done()
@@ -204,10 +217,11 @@ async def test_livestream_ended_by_blink(
     reader, writer = await _async_connect(hass)
     async with asyncio.timeout(5):
         assert await reader.read() == b""
-        await livestream.stopped.wait()
-        while "Livestream for Camera 1 failed" not in caplog.text:
-            await asyncio.sleep(0)
     writer.close()
+
+    await _async_connect_and_wait_closed(hass)
+    assert camera.init_livestream.await_count == 1
+    command_done.set()
 
 
 @pytest.mark.parametrize(
@@ -217,6 +231,7 @@ async def test_livestream_ended_by_blink(
         pytest.param(NotImplementedError("rtsps://"), id="unsupported"),
         pytest.param(TimeoutError, id="timeout"),
         pytest.param(TypeError, id="no_response"),
+        pytest.param(ValueError("missing server"), id="missing_server"),
     ],
 )
 @pytest.mark.usefixtures("mock_blink_api", "mock_blink_auth_api", "socket_enabled")

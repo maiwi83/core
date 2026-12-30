@@ -99,7 +99,7 @@ class BlinkCamera(CoordinatorEntity[BlinkUpdateCoordinator], Camera):
         """Serve a client with a liveview that ends when the last client leaves."""
         # Blink allows one liveview per camera, so clients share a running one
         async with self._liveview_lock:
-            feed: asyncio.Task[None] | None = None
+            started: float | None = None
             if (livestream := self._livestream) is None or not livestream.is_joinable:
                 livestream = await self._async_start_liveview()
                 if livestream is None:
@@ -108,28 +108,20 @@ class BlinkCamera(CoordinatorEntity[BlinkUpdateCoordinator], Camera):
                 started = time.monotonic()
                 self._livestream = livestream
                 # Not started eagerly, so the client has joined before it can end
-                feed = self.hass.async_create_background_task(
-                    self._async_feed_liveview(livestream),
+                self.hass.async_create_background_task(
+                    self._async_feed_liveview(livestream, started),
                     f"blink livestream {self._camera.name}",
                     eager_start=False,
                 )
         await livestream.join(reader, writer)
-        if feed is None:
-            return
         # Blink closed the connection if the client left after it, even if
         # blinkpy is still polling the command API and the feed is running
-        ended_by_blink = feed.done() or (
-            livestream.target_reader is not None and livestream.target_reader.at_eof()
-        )
-        try:
-            await feed
-        except OSError as err:
-            _LOGGER.warning("Livestream for %s failed: %s", self._camera.name, err)
-        if ended_by_blink and time.monotonic() - started < LIVEVIEW_MIN_DURATION:
-            _LOGGER.warning(
-                "Blink ended the livestream for %s right away", self._camera.name
-            )
-            self._block_liveview()
+        if (
+            started is not None
+            and livestream.target_reader is not None
+            and livestream.target_reader.at_eof()
+        ):
+            self._liveview_ended_by_blink(started)
 
     async def _async_start_liveview(self) -> BlinkLiveStream | None:
         """Start a new liveview, unless liveviews are blocked or it fails."""
@@ -140,14 +132,22 @@ class BlinkCamera(CoordinatorEntity[BlinkUpdateCoordinator], Camera):
             return await self._camera.init_livestream()
         except UnauthorizedError:
             self.coordinator.config_entry.async_start_reauth(self.hass)
-        except (KeyError, NotImplementedError, TimeoutError, TypeError) as err:
+        except (
+            KeyError,
+            NotImplementedError,
+            TimeoutError,
+            TypeError,
+            ValueError,
+        ) as err:
             _LOGGER.warning(
                 "Could not start livestream for %s: %s", self._camera.name, err
             )
             self._block_liveview()
         return None
 
-    async def _async_feed_liveview(self, livestream: BlinkLiveStream) -> None:
+    async def _async_feed_liveview(
+        self, livestream: BlinkLiveStream, started: float
+    ) -> None:
         """Stream the liveview to its clients until it ends."""
         # Leaving the context disconnects the clients and ends the Blink session
         async with livestream:
@@ -157,6 +157,20 @@ class BlinkCamera(CoordinatorEntity[BlinkUpdateCoordinator], Camera):
                 # A new liveview may have replaced this one already
                 if self._livestream is livestream:
                     self._livestream = None
+            # blinkpy logs connection errors and returns, so clients that are
+            # still there did not end the liveview
+            if livestream.clients:
+                self._liveview_ended_by_blink(started)
+
+    def _liveview_ended_by_blink(self, started: float) -> None:
+        """Block new liveviews if Blink ended one right after it started."""
+        now = time.monotonic()
+        if now < self._liveview_blocked_until or now - started >= LIVEVIEW_MIN_DURATION:
+            return
+        _LOGGER.warning(
+            "Blink ended the livestream for %s right away", self._camera.name
+        )
+        self._block_liveview()
 
     def _block_liveview(self) -> None:
         """Do not start new liveviews for a while."""

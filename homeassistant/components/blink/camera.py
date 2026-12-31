@@ -107,7 +107,8 @@ class BlinkCamera(CoordinatorEntity[BlinkUpdateCoordinator], Camera):
                     return
                 started = time.monotonic()
                 self._livestream = livestream
-                # Not started eagerly, so the client has joined before it can end
+                # Not started eagerly, so the client joins before the liveview
+                # can end, e.g. if the connection to Blink fails right away
                 self.hass.async_create_background_task(
                     self._async_feed_liveview(livestream, started),
                     f"blink livestream {self._camera.name}",
